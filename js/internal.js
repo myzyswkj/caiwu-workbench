@@ -3206,6 +3206,7 @@
     return '<div id="bulkBar" class="bulk-bar">' +
       '<span class="bulk-info">已选 <b id="bulkCount">0</b> 条</span>' +
       '<button class="btn sm" id="bulkSetBtn">批量设置字段值</button>' +
+      '<button class="btn sm" id="bulkMergeBtn" disabled>合并选中</button>' +
       '<button class="btn sm" id="bulkDateBtn">批量调整日期</button>' +
       '<button class="btn sm" id="bulkSkipBtn">标记不参与分摊</button>' +
       '<button class="btn ghost sm" id="bulkUnskipBtn">恢复待分摊</button>' +
@@ -3215,10 +3216,14 @@
   }
   function updateBulkCount() {
     var el = document.getElementById('bulkCount');
-    if (el) el.textContent = Object.keys(state.selIds).length;
+    var n = Object.keys(state.selIds).length;
+    if (el) el.textContent = n;
+    var merge = document.getElementById('bulkMergeBtn');
+    if (merge) merge.disabled = n < 2;
   }
   function bindBulkBar() {
     var set = document.getElementById('bulkSetBtn'); if (set) set.onclick = openBulkSet;
+    var merge = document.getElementById('bulkMergeBtn'); if (merge) merge.onclick = openMergeSelected;
     var dt = document.getElementById('bulkDateBtn'); if (dt) dt.onclick = openBulkDate;
     var del = document.getElementById('bulkDelBtn'); if (del) del.onclick = openBulkDelete;
     var skip = document.getElementById('bulkSkipBtn'); if (skip) skip.onclick = function () { bulkSetAllocFlag(true); };
@@ -3241,6 +3246,177 @@
       FW.qa('#txTable .sel-cb').forEach(function (cb) { cb.checked = sa.checked; });
       updateBulkCount();
     };
+  }
+  /* ---------- 合并选中流水 ---------- */
+  function mergeRound2(n) { return Math.round((Number(n) || 0) * 100) / 100; }
+  function mergeUniq(arr) {
+    var seen = {}, out = [];
+    (arr || []).forEach(function (x) {
+      x = String(x == null ? '' : x).trim();
+      if (!x || seen[x]) return;
+      seen[x] = true; out.push(x);
+    });
+    return out;
+  }
+  function mergeSelectedRecords() {
+    var ids = Object.keys(state.selIds || {});
+    var list = all();
+    return list.filter(function (t) { return ids.indexOf(t.id) >= 0; }).sort(function (a, b) {
+      return String(a.date || '').localeCompare(String(b.date || ''));
+    });
+  }
+  function mergeAccountKey(t) {
+    if (t.type === 'transfer') return 'transfer:' + (t.fromAccount || '') + '->' + (t.toAccount || '');
+    if (t.type === 'equity') return 'equity:' + (t.equityDir || 'in') + ':' + (t.account || '');
+    return String(t.account || '');
+  }
+  function mergeAccountLabel(t) {
+    if (t.type === 'transfer') return (t.fromAccount || '') + ' → ' + (t.toAccount || '');
+    return String(t.account || '（未填账户）');
+  }
+  function mergeFeePermille(t) {
+    var deduct = Number(t.deduct) || 0, amount = Number(t.amount) || 0;
+    if (!(deduct > 0)) return 0;
+    if (t.feePermille != null && t.feePermille !== '') return Number(t.feePermille) || 0;
+    return amount + deduct > 0 ? +(deduct / (amount + deduct) * 1000).toFixed(3) : 0;
+  }
+  function buildMergeData(recs) {
+    if (recs.length < 2) return { ok: false, error: '请至少勾选 2 条流水' };
+    if (FW.convenience && FW.convenience.isClosedMonth) {
+      for (var ci = 0; ci < recs.length; ci++) {
+        if (FW.convenience.isClosedMonth(recs[ci].date)) {
+          return { ok: false, error: '所选流水中有已结账月份（' + String(recs[ci].date).slice(0, 7) + '），请先撤销月结再合并' };
+        }
+      }
+    }
+    var first = recs[0], type = first.type;
+    for (var i = 1; i < recs.length; i++) {
+      if (recs[i].type !== type) return { ok: false, error: '只能合并同类型的流水（所选包含多种类型）' };
+      if (mergeAccountKey(recs[i]) !== mergeAccountKey(first)) return { ok: false, error: '只能合并账户相同的流水（避免账户余额归属混乱）' };
+    }
+    // 收入服务费率/名称不同会改变项目成本分摊，禁止静默合并
+    if (type === 'income') {
+      var feeP = mergeFeePermille(first), feeN = feeP > 0 ? String(first.feeName || '服务费') : '';
+      for (var fi = 1; fi < recs.length; fi++) {
+        if (Math.abs(mergeFeePermille(recs[fi]) - feeP) > 0.0005) return { ok: false, error: '所选收入流水的服务费率不一致，无法准确合并，请先统一费率' };
+        if (feeP > 0 && String(recs[fi].feeName || '服务费') !== feeN) return { ok: false, error: '所选收入流水的服务费名称不一致，无法准确合并，请先统一名称' };
+      }
+    }
+    var totalCents = 0, deductCents = 0, allocTotalCents = 0, unallocCents = 0;
+    var projCents = {}, photos = [], cats = [], parties = [], reimbursers = [], remarks = [], dates = [];
+    var hasAllocRows = false, allSkip = true;
+    recs.forEach(function (t) {
+      var cents = Math.round((Number(t.amount) || 0) * 100);
+      totalCents += cents;
+      deductCents += Math.round((Number(t.deduct) || 0) * 100);
+      if (t.skipAlloc) allSkip = allSkip && true; else allSkip = false;
+      if (t.date) dates.push(t.date);
+      if (t.category) cats.push(t.category);
+      if (t.party) parties.push(t.party);
+      if (t.reimburser) reimbursers.push(t.reimburser);
+      if (t.remark) remarks.push(t.remark);
+      (t.photos || []).forEach(function (p) { if (p) photos.push(p); });
+      var rowAlloc = 0;
+      if (t.allocations && t.allocations.length) {
+        hasAllocRows = true;
+        t.allocations.forEach(function (a) {
+          var p = String(a.project || '').trim(), c = Math.round((Number(a.amount) || 0) * 100);
+          if (!p || c <= 0) return;
+          projCents[p] = (projCents[p] || 0) + c; rowAlloc += c;
+        });
+      } else if (t.project && String(t.project).trim()) {
+        hasAllocRows = true;
+        var pn = String(t.project).trim();
+        projCents[pn] = (projCents[pn] || 0) + cents; rowAlloc = cents;
+      }
+      if (rowAlloc > cents + 1) return;
+      allocTotalCents += rowAlloc;
+      unallocCents += Math.max(0, cents - rowAlloc);
+    });
+    if (allocTotalCents > totalCents + 1) return { ok: false, error: '所选流水的项目分摊金额超过本金，请先修正后再合并' };
+    var allocs = Object.keys(projCents).map(function (p) { return { project: p, amount: projCents[p] / 100 }; });
+    var sameSingleProject = !hasAllocRows ? '' : (allocs.length === 1 && unallocCents === 0 && recs.every(function (t) { return !(t.allocations && t.allocations.length) && String(t.project || '').trim() === allocs[0].project; }) ? allocs[0].project : '');
+    var catList = mergeUniq(cats);
+    var data = {
+      ok: true, type: type, first: first, count: recs.length,
+      amount: totalCents / 100, deduct: deductCents / 100,
+      feePermille: type === 'income' ? mergeFeePermille(first) : 0,
+      feeName: type === 'income' && mergeFeePermille(first) > 0 ? String(first.feeName || '服务费') : '',
+      date: dates.sort()[0] || FW.today(),
+      category: catList.length === 1 ? catList[0] : '', needsCategory: catList.length > 1,
+      categoryList: catList,
+      accountLabel: mergeAccountLabel(first),
+      party: mergeUniq(parties).join('、'), reimburser: mergeUniq(reimbursers).join('、'),
+      remark: mergeUniq(remarks).join('；'),
+      photos: mergeUniq(photos),
+      project: sameSingleProject,
+      allocations: sameSingleProject ? [] : allocs,
+      unallocated: unallocCents / 100,
+      skipAlloc: allSkip
+    };
+    return data;
+  }
+  function openMergeSelected() {
+    var recs = mergeSelectedRecords();
+    var d = buildMergeData(recs);
+    if (!d.ok) { FW.toast(d.error); return; }
+    var cp = d.category.split(' / ');
+    var c1 = cp[0] || '', c2 = cp[1] || '';
+    var allocRows = d.allocations.map(function (a) {
+      return '<tr><td>' + FW.esc(a.project) + '</td><td class="num">' + FW.fmtMoney(a.amount) + '</td></tr>';
+    }).join('');
+    if (d.unallocated > 0.004) allocRows += '<tr><td class="muted">未分摊</td><td class="num muted">' + FW.fmtMoney(d.unallocated) + '</td></tr>';
+    var allocHtml = allocRows ? '<div class="muted" style="font-size:12px;margin:10px 0 4px">项目分摊预览（按原流水金额聚合）</div><table class="tbl"><thead><tr><th>项目</th><th class="num">金额</th></tr></thead><tbody>' + allocRows + '</tbody></table>' : '';
+    var body =
+      '<div class="muted" style="font-size:12px;line-height:1.7;margin-bottom:10px">将 <b>' + d.count + '</b> 条流水合并为 <b>1</b> 条：金额相加、凭证图片合并、项目分摊按原金额保留。<b>原 ' + d.count + ' 条记录会被删除，但凭证图片保留。</b></div>' +
+      '<div class="form-grid">' +
+        '<div class="field"><label>合并后日期</label><input id="mgDate" type="date" value="' + FW.esc(d.date) + '"></div>' +
+        '<div class="field"><label>类型</label><input value="' + FW.esc(typeMeta(d.first).tag) + '" disabled></div>' +
+        '<div class="field"><label>账户</label><input value="' + FW.esc(d.accountLabel) + '" disabled></div>' +
+        '<div class="field"><label>合并金额</label><input value="' + FW.fmtMoney(d.amount) + '" disabled style="font-weight:800"></div>' +
+        '<div class="field"><label>一级分类</label><select id="mgCat1">' + cat1Opts(c1) + '</select></div>' +
+        '<div class="field"><label>二级分类</label><select id="mgCat2">' + cat2Opts(c1, c2) + '</select></div>' +
+        '<div class="field"><label>对方单位 / 个人</label><input id="mgParty" value="' + FW.esc(d.party) + '"></div>' +
+        '<div class="field"><label>报销人</label><input id="mgReimburser" value="' + FW.esc(d.reimburser) + '"></div>' +
+        '<div class="field full"><label>备注（自动合并去重）</label><textarea id="mgRemark" rows="2">' + FW.esc(d.remark) + '</textarea></div>' +
+      '</div>' +
+      allocHtml +
+      '<div class="muted" style="font-size:12px;margin-top:8px">凭证图片：<b>' + d.photos.length + '</b> 张（已去重合并）' + (d.type === 'income' && d.deduct > 0 ? '；服务费合计 ' + FW.fmtMoney(d.deduct) : '') + '</div>' +
+      (d.needsCategory ? '<div class="muted" style="font-size:12px;color:#B45309;margin-top:6px">所选流水分类不同，请在下方选择合并后使用的分类。</div>' : '') +
+      '<div class="form-actions"><button class="btn ghost" id="mgCancel">取消</button><button class="btn" id="mgGo">合并为 1 条（删除原 ' + d.count + ' 条）</button></div>';
+    FW.openModal('合并选中流水', body, function () {
+      var cat1 = document.getElementById('mgCat1'), cat2 = document.getElementById('mgCat2');
+      cat1.onchange = function () { cat2.innerHTML = cat2Opts(this.value, ''); };
+      document.getElementById('mgCancel').onclick = FW.closeModal;
+      document.getElementById('mgGo').onclick = function () {
+        var category = cat1.value ? (cat2.value ? cat1.value + ' / ' + cat2.value : cat1.value) : '';
+        if (d.needsCategory && !category) { FW.toast('所选流水分类不同，请选择合并后使用的分类'); return; }
+        var rec = {
+          id: FW.db.uid('t_'), date: document.getElementById('mgDate').value || d.date,
+          type: d.type, project: d.project,
+          party: (document.getElementById('mgParty').value || '').trim(),
+          reimburser: (document.getElementById('mgReimburser').value || '').trim(),
+          amount: d.amount, remark: (document.getElementById('mgRemark').value || '').trim(),
+          photos: d.photos.slice(), category: category,
+          account: d.first.account || '', fromAccount: d.first.fromAccount || '', toAccount: d.first.toAccount || '', equityDir: d.first.equityDir || 'in',
+          skipAlloc: d.skipAlloc
+        };
+        if (d.allocations.length) rec.allocations = d.allocations.map(function (a) { return { project: a.project, amount: a.amount }; });
+        if (d.type === 'income') {
+          rec.deduct = d.deduct;
+          rec.feePermille = d.deduct > 0 ? d.feePermille : '';
+          rec.feeName = d.deduct > 0 ? d.feeName : '';
+        }
+        var remove = {};
+        recs.forEach(function (t) { remove[t.id] = true; });
+        var cleaned = all().filter(function (t) { return !remove[t.id]; });
+        cleaned.push(rec);
+        FW.db.saveList(KEY, cleaned);
+        state.selMode = false; state.selIds = {};
+        FW.closeModal(); render();
+        FW.toast('已合并 ' + d.count + ' 条流水为 1 条（金额 ' + FW.fmtMoney(d.amount) + '，凭证 ' + d.photos.length + ' 张）');
+      };
+    });
   }
   var BULK_FIELDS = { category: '分类', account: '账户', project: '项目', party: '对方单位/个人', reimburser: '报销人', type: '类型' };
   function bulkFieldInputHtml(field) {
