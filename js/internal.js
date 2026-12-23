@@ -1966,20 +1966,28 @@
     function col(name) { for (var k = 0; k < header.length; k++) if (header[k].indexOf(name) > -1) return k; return -1; }
     var cTime = col('交易时间'), cParty = col('交易对方'), cGoods = col('商品'),
         cInout = col('收/支'), cAmt = col('金额'), cPay = col('支付方式'), cStatus = col('当前状态'), cNote = col('备注');
-    var rows = [], skipped = 0;
+    var rows = [], skipped = 0, skipDetails = [];
+    function skipRecord(f, reason) {
+      skipped++;
+      skipDetails.push({
+        date: (f[cTime] || '').trim(), party: (f[cParty] || '').trim(),
+        amount: (f[cAmt] || '').trim(), inout: (f[cInout] || '').trim(),
+        status: (f[cStatus] || '').trim(), reason: reason, line: f
+      });
+    }
     for (var j = headerIdx + 1; j < lines.length; j++) {
       var ln = lines[j].trim();
       if (!ln) continue;
       var f = csvSplit(ln);
       var inout = (f[cInout] || '').trim();
       var status = (f[cStatus] || '').trim();
-      if (inout === '不计收支') { skipped++; continue; }
+      if (inout === '不计收支') { skipRecord(f, '不计收支'); continue; }
       var isRefund = /退还|退款/.test(status);
       // 退款：未收到的跳过；已收到的记为「退款收入」（冲减支出，不计入总收入）
       if (isRefund) {
         if (/已收钱|已转账/.test(status)) {
           var ramt = parseFloat((f[cAmt] || '').replace(/[￥¥\s,]/g, ''));
-          if (isNaN(ramt)) { skipped++; continue; }
+          if (isNaN(ramt)) { skipRecord(f, '退款金额无法识别'); continue; }
           ramt = Math.abs(ramt);
           var rdt = (f[cTime] || '').slice(0, 10);
           var rparty = (f[cParty] || '').trim();
@@ -1991,11 +1999,11 @@
           rows.push({ date: rdt, type: 'refund', amount: ramt, project: '', party: rparty, remark: rremark, account: raccount, _status: status, _inout: inout });
           continue;
         }
-        skipped++; continue;
+        skipRecord(f, /已收钱|已转账/.test(status) ? '退款状态未到账（' + status + '）' : '退款未到账（' + status + '）'); continue;
       }
-      if (inout !== '收入' && inout !== '支出') { skipped++; continue; }
+      if (inout !== '收入' && inout !== '支出') { skipRecord(f, '收支类型无法识别'); continue; }
       var amt = parseFloat((f[cAmt] || '').replace(/[￥¥\s,]/g, ''));
-      if (isNaN(amt)) { skipped++; continue; }
+      if (isNaN(amt)) { skipRecord(f, '金额无法识别'); continue; }
       // 微信 Excel 账单中支出金额可能以负数存储（金额反映资金流向），统一取绝对值，
       // 方向完全由「收/支」列决定，避免负数导致汇总时支出被抵消 / 收入支出颠倒。
       amt = Math.abs(amt);
@@ -2008,7 +2016,7 @@
       var account = /银行卡|信用卡/.test(pay) ? '银行卡' : '微信';
       rows.push({ date: dt, type: inout === '收入' ? 'income' : 'expense', amount: amt, project: '', party: party, remark: remark, account: account, _status: status, _inout: inout });
     }
-    return { ok: true, rows: rows, skipped: skipped };
+    return { ok: true, rows: rows, skipped: skipped, skipDetails: skipDetails };
   }
   function guessMap(headers) {
     function find(words) {
@@ -2095,8 +2103,9 @@
     });
     return n;
   }
-  function openImportPreview(rows, skipped, mode) {
+  function openImportPreview(rows, skipped, mode, skipDetails) {
     impPreviewState = { rows: rows, chosen: rows.map(function () { return true; }) };
+    skipDetails = skipDetails || [];
     var s = impPreviewState;
     function renderPreview() {
       var existKeys = {};
@@ -2123,8 +2132,18 @@
         '</tr>';
       }).join('');
       var cnt = s.chosen.filter(Boolean).length;
+      var skipHtml = '';
+      if (skipped) {
+        var skipRows = skipDetails.map(function (r) {
+          return '<tr><td>' + FW.esc(r.date || '—') + '</td><td>' + FW.esc(r.party || '—') + '</td><td class="num">' + FW.esc(r.amount || '—') + '</td><td>' + FW.esc(r.inout || '—') + '</td><td>' + FW.esc(r.status || '—') + '</td><td style="color:#B45309">' + FW.esc(r.reason || '无法识别') + '</td></tr>';
+        }).join('');
+        skipHtml = '<details style="margin:0 0 10px;border:1px solid #F0D9A8;border-radius:8px;padding:8px 10px;background:#FFFBEB">' +
+          '<summary style="cursor:pointer;color:#92400E;font-weight:700">查看跳过明细（' + skipped + ' 笔，不导入）</summary>' +
+          '<div style="max-height:28vh;overflow:auto;margin-top:8px"><table><thead><tr><th>交易时间</th><th>对方</th><th class="num">金额</th><th>收/支</th><th>当前状态</th><th>跳过原因</th></tr></thead><tbody>' + skipRows + '</tbody></table></div></details>';
+      }
       var body =
-        '<div class="muted" style="font-size:12px;margin-bottom:8px">共解析 <b>' + s.rows.length + '</b> 笔' + (skipped ? '，跳过 ' + skipped + ' 笔（退款 / 不计收支 / 无法识别）' : '') + (dupCount ? '；<b style="color:#C9A227">⚠️ ' + dupCount + ' 笔疑似重复</b>' : '') + '。勾选要导入的，取消的将被忽略。</div>' +
+        '<div class="muted" style="font-size:12px;margin-bottom:8px">共解析 <b>' + s.rows.length + '</b> 笔' + (skipped ? '，跳过 ' + skipped + ' 笔（展开下方明细可查看原因）' : '') + (dupCount ? '；<b style="color:#C9A227">⚠️ ' + dupCount + ' 笔疑似重复</b>' : '') + '。勾选要导入的，取消的将被忽略。</div>' +
+        skipHtml +
         '<div style="max-height:46vh;overflow:auto"><table id="impPrevTable"><thead><tr><th><input type="checkbox" id="impAll" checked></th><th>日期</th><th>类型</th><th class="num">金额</th><th>对方单位/个人</th><th>备注</th><th>账户</th></tr></thead><tbody>' + trs + '</tbody></table></div>' +
         '<div class="form-actions"><button class="btn ghost" id="impPrevCancel">取消</button><button class="btn" id="impDo">确认导入 <span id="impCnt">' + cnt + '</span> 笔</button></div>';
       FW.openModal('确认导入', body, function () {
@@ -2225,7 +2244,7 @@
               if (res.ok === false) { FW.toast(res.msg); return; }
               if (!res.rows.length) { FW.toast('没有可导入的记录（跳过 ' + res.skipped + ' 行）'); return; }
               FW.closeModal();
-              openImportPreview(res.rows, res.skipped, mode);
+              openImportPreview(res.rows, res.skipped, mode, res.skipDetails);
             } catch (e) { FW.toast('Excel 解析失败：' + (e && e.message ? e.message : e)); }
           };
           fr.onerror = function () { FW.toast('文件读取失败'); };
@@ -2250,7 +2269,7 @@
           if (res.ok === false) { FW.toast(res.msg); return; }
           if (!res.rows.length) { FW.toast('没有可导入的记录（跳过 ' + res.skipped + ' 行）'); return; }
           FW.closeModal();
-          openImportPreview(res.rows, res.skipped, mode);
+          openImportPreview(res.rows, res.skipped, mode, res.skipDetails);
         });
       };
     });
